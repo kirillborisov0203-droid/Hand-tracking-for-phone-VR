@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>摄像头手势 → VR 控制器</title>
+  <style>
+    body {
+      margin: 0;
+      overflow: hidden;
+      background: #0a0a1a;
+      font-family: system-ui, sans-serif;
+    }
+    #info {
+      position: fixed;
+      top: 16px;
+      left: 16px;
+      color: #aaccff;
+      background: rgba(0, 0, 0, 0.6);
+      padding: 10px 16px;
+      border-radius: 8px;
+      font-size: 14px;
+      z-index: 10;
+      backdrop-filter: blur(4px);
+      border: 1px solid rgba(100, 180, 255, 0.3);
+      pointer-events: none;
+    }
+    #info span {
+      color: #66ffcc;
+      font-weight: bold;
+    }
+    #video-preview {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      width: 240px;
+      height: 180px;
+      border-radius: 12px;
+      border: 2px solid rgba(100, 180, 255, 0.5);
+      object-fit: cover;
+      transform: scaleX(-1);
+      z-index: 10;
+      opacity: 0.85;
+      box-shadow: 0 0 30px rgba(0, 100, 255, 0.3);
+    }
+    #status {
+      position: fixed;
+      bottom: 20px;
+      left: 20px;
+      color: #88aaff;
+      background: rgba(0, 0, 0, 0.5);
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      z-index: 10;
+    }
+  </style>
+</head>
+<body>
+  <div id="info">
+    ✋ 手势 → <span>VR 控制器</span> · 移动双手查看射线与球体
+  </div>
+  <div id="status">正在加载模型…</div>
+  <video id="video-preview" autoplay muted playsinline></video>
+
+  <!-- 引入 Three.js 与 MediaPipe Tasks Vision -->
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/",
+        "@mediapipe/tasks-vision": "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs"
+      }
+    }
+  </script>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
+
+    // ---------- 1. 场景初始化 ----------
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x0a0a1a);
+    scene.fog = new THREE.FogExp2(0x0a0a1a, 0.015);
+
+    const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.01, 100);
+    camera.position.set(0, 1.2, 2.2);
+    camera.lookAt(0, 1.0, 0);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.shadowMap.enabled = true;
+    document.body.appendChild(renderer.domElement);
+
+    // 环境光与点光
+    const ambient = new THREE.AmbientLight(0x404060);
+    scene.add(ambient);
+    const dirLight = new THREE.DirectionalLight(0xffffff, 1.2);
+    dirLight.position.set(1, 3, 2);
+    scene.add(dirLight);
+    const fillLight = new THREE.PointLight(0x4466ff, 0.8, 10);
+    fillLight.position.set(-1, 1, 2);
+    scene.add(fillLight);
+
+    // 网格地面（增强空间感）
+    const gridHelper = new THREE.GridHelper(6, 20, 0x3366aa, 0x224466);
+    gridHelper.position.y = -0.5;
+    scene.add(gridHelper);
+
+    // 一些参考立方体，让控制器有“可指向”的目标
+    const targets = [];
+    const targetPositions = [
+      [-1.2, 1.0, -0.8],
+      [1.2, 0.8, -1.0],
+      [0, 1.5, -1.2],
+      [-0.8, 0.3, -0.6],
+      [0.9, 1.2, -0.5]
+    ];
+    targetPositions.forEach((pos, i) => {
+      const geo = new THREE.BoxGeometry(0.15, 0.15, 0.15);
+      const mat = new THREE.MeshStandardMaterial({
+        color: new THREE.Color().setHSL(i * 0.15 + 0.5, 0.8, 0.6),
+        emissive: new THREE.Color().setHSL(i * 0.15 + 0.5, 0.8, 0.2),
+        roughness: 0.3,
+        metalness: 0.1
+      });
+      const box = new THREE.Mesh(geo, mat);
+      box.position.set(pos[0], pos[1], pos[2]);
+      box.castShadow = true;
+      box.receiveShadow = true;
+      scene.add(box);
+      targets.push(box);
+    });
+
+    // ---------- 2. 控制器视觉元素（每只手一组） ----------
+    // 每只手包含：一个球体（代表手掌/腕部位置）、一条射线（指向食指方向）、以及指尖的小球
+    class HandController {
+      constructor(color) {
+        this.group = new THREE.Group();
+
+        // 手掌球体
+        const sphereGeo = new THREE.SphereGeometry(0.06, 16, 16);
+        const sphereMat = new THREE.MeshStandardMaterial({
+          color: color,
+          emissive: color,
+          emissiveIntensity: 0.6,
+          roughness: 0.2,
+          metalness: 0.4
+        });
+        this.palmSphere = new THREE.Mesh(sphereGeo, sphereMat);
+        this.palmSphere.castShadow = true;
+        this.group.add(this.palmSphere);
+
+        // 射线（从手掌指向食指方向）
+        const rayGeo = new THREE.BufferGeometry().setFromPoints([
+          new THREE.Vector3(0, 0, 0),
+          new THREE.Vector3(0, 0, -0.6)
+        ]);
+        const rayMat = new THREE.LineBasicMaterial({ color: color, transparent: true, opacity: 0.7 });
+        this.rayLine = new THREE.Line(rayGeo, rayMat);
+        this.group.add(this.rayLine);
+
+        // 射线末端的小光点
+        const tipGeo = new THREE.SphereGeometry(0.025, 8, 8);
+        const tipMat = new THREE.MeshStandardMaterial({ color: color, emissive: color, emissiveIntensity: 1.0 });
+        this.rayTip = new THREE.Mesh(tipGeo, tipMat);
+        this.rayTip.position.set(0, 0, -0.6);
+        this.group.add(this.rayTip);
+
+        // 食指指尖标记（更小的球）
+        const fingerGeo = new THREE.SphereGeometry(0.018, 8, 8);
+        const fingerMat = new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: color, emissiveIntensity: 0.8 });
+        this.indexTip = new THREE.Mesh(fingerGeo, fingerMat);
+        this.group.add(this.indexTip);
+
+        this.group.visible = false; // 默认隐藏，检测到手后显示
+      }
+
+      // 根据手腕位置和食指方向更新
+      update(wristPos, indexDir, indexTipPos) {
+        if (!wristPos) {
+          this.group.visible = false;
+          return;
+        }
+        this.group.visible = true;
+        this.group.position.copy(wristPos);
+
+        // 射线朝向食指方向
+        if (indexDir && indexDir.lengthSq() > 0.001) {
+          const dir = indexDir.clone().normalize();
+          // 让射线长度固定 0.6，但方向跟随食指
+          const end = dir.clone().multiplyScalar(0.6);
+          this.rayLine.geometry.setFromPoints([new THREE.Vector3(0, 0, 0), end]);
+          this.rayTip.position.copy(end);
+        }
+
+        // 食指指尖小球（相对于手掌的局部位置）
+        if (indexTipPos) {
+          const localTip = indexTipPos.clone().sub(wristPos);
+          this.indexTip.position.copy(localTip);
+        }
+      }
+    }
+
+    const leftController = new HandController(0x44aaff); // 蓝色：左手
+    const rightController = new HandController(0xff6644); // 红色：右手
+    scene.add(leftController.group);
+    scene.add(rightController.group);
+
+    // ---------- 3. MediaPipe Hand Landmarker 初始化与摄像头 ----------
+    const video = document.getElementById('video-preview');
+    const statusEl = document.getElementById('status');
+
+    let handLandmarker = null;
+    let webcamStream = null;
+    let lastVideoTime = -1;
+    let lastResults = null;
+
+    async function initHandLandmarker() {
+      statusEl.textContent = '正在加载手势模型…';
+      const vision = await FilesetResolver.forVisionTasks(
+        'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm'
+      );
+      handLandmarker = await HandLandmarker.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
+          delegate: 'GPU'
+        },
+        runningMode: 'VIDEO',
+        numHands: 2,
+        minHandDetectionConfidence: 0.5,
+        minHandPresenceConfidence: 0.5,
+        minTrackingConfidence: 0.5
+      });
+      statusEl.textContent = '模型已加载，正在启动摄像头…';
+    }
+
+    async function startWebcam() {
+      try {
+        webcamStream = await navigator.mediaDevices.getUserMedia({
+          video: { width: 640, height: 480, facingMode: 'user' },
+          audio: false
+        });
+        video.srcObject = webcamStream;
+        await video.play();
+        statusEl.textContent = '✅ 摄像头已启动，请将手放在画面中';
+      } catch (err) {
+        statusEl.textContent = '❌ 摄像头启动失败：' + err.message;
+        console.error(err);
+      }
+    }
+
+    // ---------- 4. 坐标转换：MediaPipe 图像坐标 → Three.js 世界坐标 ----------
+    // MediaPipe 输出的 landmarks 是归一化坐标 (x,y ∈ [0,1], z 为相对深度)
+    // 我们将其映射到一个舒适的手部活动空间：x ∈ [-1.5, 1.5], y ∈ [0.5, 2.0], z ∈ [-1.5, 0.5]
+    function landmarkToWorld(lm, handedness) {
+      // 镜像 x（因为摄像头画面是镜像的，这样左手在左、右手在右更自然）
+      const mx = 1 - lm.x; // 翻转 x
+      const my = 1 - lm.y; // 翻转 y，让手向上移动时 y 增大
+      const mz = lm.z;     // z 保持，但 MediaPipe 的 z 是相对深度，越小越近
+
+      // 映射到世界空间
+      const worldX = (mx - 0.5) * 3.0;      // [-1.5, 1.5]
+      const worldY = 1.0 + (my - 0.5) * 2.0; // [0.0, 2.0] 中心约 1.0
+      const worldZ = -0.8 + mz * 1.5;       // 基准 -0.8，深度变化范围约 [-0.8, 0.7]
+
+      return new THREE.Vector3(worldX, worldY, worldZ);
+    }
+
+    // ---------- 5. 处理检测结果并更新控制器 ----------
+    function processResults(results) {
+      lastResults = results;
+
+      const landmarks = results.landmarks;
+      const handedness = results.handedness; // 每只手一个数组，包含 label ("Left"/"Right")
+
+      // 重置可见性
+      leftController.group.visible = false;
+      rightController.group.visible = false;
+
+      if (!landmarks || landmarks.length === 0) return;
+
+      for (let i = 0; i < landmarks.length; i++) {
+        const handLms = landmarks[i];
+        const handLabel = handedness[i]?.[0]?.categoryName || 'Right'; // "Left" 或 "Right"
+
+        // 关键点索引：0=手腕, 5=食指根部(MCP), 8=食指指尖(TIP), 9=中指根部(MCP)
+        const wristLm = handLms[0];
+        const indexMcpLm = handLms[5];
+        const indexTipLm = handLms[8];
+        const middleMcpLm = handLms[9];
+
+        // 转换到世界坐标
+        const wristWorld = landmarkToWorld(wristLm, handLabel);
+        const indexMcpWorld = landmarkToWorld(indexMcpLm, handLabel);
+        const indexTipWorld = landmarkToWorld(indexTipLm, handLabel);
+        const middleMcpWorld = landmarkToWorld(middleMcpLm, handLabel);
+
+        // 计算食指方向（从食指根部指向指尖）
+        const indexDir = indexTipWorld.clone().sub(indexMcpWorld);
+
+        // 选择左手还是右手控制器
+        const controller = (handLabel === 'Left') ? leftController : rightController;
+
+        // 更新控制器：手腕位置作为球体位置，食指方向作为射线方向，食指指尖用于显示小点
+        controller.update(wristWorld, indexDir, indexTipWorld);
+
+        // 额外：让射线起点稍微偏向手掌中心（手腕与中指根部的中点）
+        // 其实 wristWorld 已经足够，但我们可以用 middleMcpWorld 稍微调整，让球体更居中
+        const palmCenter = wristWorld.clone().lerp(middleMcpWorld, 0.4);
+        controller.group.position.copy(palmCenter);
+
+        // 射线方向基于食指，但起点在 palmCenter
+        if (indexDir.lengthSq() > 0.001) {
+          const dir = indexDir.clone().normalize();
+          const end = dir.clone().multiplyScalar(0.6);
+          controller.rayLine.geometry.setFromPoints([new THREE.Vector3(0, 0, 0), end]);
+          controller.rayTip.position.copy(end);
+        }
+        // 食指指尖小球相对于 palmCenter 的位置
+        const localTip = indexTipWorld.clone().sub(palmCenter);
+        controller.indexTip.position.copy(localTip);
+      }
+    }
+
+    // ---------- 6. 主循环 ----------
+    function animate() {
+      requestAnimationFrame(animate);
+
+      // 如果有视频帧且模型就绪，进行检测
+      if (handLandmarker && video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+        lastVideoTime = video.currentTime;
+        try {
+          const results = handLandmarker.detectForVideo(video, performance.now());
+          processResults(results);
+        } catch (e) {
+          // 忽略偶发检测错误
+        }
+      }
+
+      // 让参考立方体微微旋转，增加动感
+      targets.forEach((box, idx) => {
+        box.rotation.x += 0.005 + idx * 0.001;
+        box.rotation.y += 0.007;
+      });
+
+      renderer.render(scene, camera);
+    }
+
+    // ---------- 7. 启动流程 ----------
+    (async () => {
+      await initHandLandmarker();
+      await startWebcam();
+      animate();
+    })();
+
+    // 窗口自适应
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+  </script>
+</body>
+</html>
